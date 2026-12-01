@@ -125,7 +125,7 @@ mod dw {
     /// Builds the deep worker's LLM from a resolved `(provider, model)`.
     /// Injectable so a test can drive the whole handler with a scripted model.
     type LlmFactory =
-        Arc<dyn Fn(&str, &str) -> Result<Arc<dyn greentic_llm::LlmProvider>> + Send + Sync>;
+        Arc<dyn Fn(&str, &str, &str) -> Result<Arc<dyn greentic_llm::LlmProvider>> + Send + Sync>;
 
     /// Production [`OperalaNodeHandler`]: builds the deep-worker's LLM from the
     /// WORKER's own `input.llm` provider/model binding, resolved per dispatch,
@@ -136,6 +136,8 @@ mod dw {
     /// serve workers bound to different providers/models.
     pub struct RuntimeOperalaNodeHandler {
         llm_factory: LlmFactory,
+        api_key: String,
+        credentials: Option<crate::runner::scoped_llm::ScopedLlmCredentials>,
         fallback_provider: Option<String>,
         fallback_model: Option<String>,
         /// The worker's bound tools. `None` when this `TenantRuntime` built no
@@ -156,17 +158,28 @@ mod dw {
             fallback_provider: Option<String>,
             fallback_model: Option<String>,
         ) -> Self {
-            let llm_factory: LlmFactory = Arc::new(move |provider: &str, model: &str| {
-                rig_llm(&api_key, base_url.as_deref(), provider, model)
-            });
+            let llm_factory: LlmFactory =
+                Arc::new(move |provider: &str, model: &str, key: &str| {
+                    rig_llm(key, base_url.as_deref(), provider, model)
+                });
             Self {
                 llm_factory,
+                api_key,
+                credentials: None,
                 fallback_provider,
                 fallback_model,
                 tools: None,
                 billing_meter: None,
                 project_id: None,
             }
+        }
+
+        pub(crate) fn with_credentials(
+            mut self,
+            credentials: crate::runner::scoped_llm::ScopedLlmCredentials,
+        ) -> Self {
+            self.credentials = Some(credentials);
+            self
         }
 
         /// Bill every LLM call a deep worker's own loop makes (plan, execute,
@@ -201,17 +214,52 @@ mod dw {
         /// Build a [`DeepWorkerInvoker`] whose LLM provider/model come from the
         /// dispatched node's `input.llm` (else the env fallback). Errors when
         /// neither is present rather than guessing a provider.
-        fn build_invoker(
+        async fn build_invoker(
             &self,
             input: &Value,
             scope: &DispatchScope<'_>,
         ) -> Result<DeepWorkerInvoker> {
+            let parent = if let Some(credentials) = &self.credentials {
+                anyhow::ensure!(
+                    scope.tenant == credentials.tenant(),
+                    "deep-worker credential tenant mismatch"
+                );
+                let ids: Vec<_> = credentials.agents().keys().cloned().collect();
+                crate::runner::operala_tools::resolve_tool_agent(
+                    &ids,
+                    input,
+                    scope.target,
+                    scope.operation,
+                )
+                .ok()
+                .and_then(|id| credentials.agents().get(id))
+                .map(|a| &a.llm)
+            } else {
+                None
+            };
             let (provider, model) = resolve_operala_provider_model(
                 input,
-                self.fallback_provider.as_deref(),
-                self.fallback_model.as_deref(),
+                parent
+                    .map(|p| p.provider.as_str())
+                    .or(self.fallback_provider.as_deref()),
+                parent
+                    .map(|p| p.model.as_str())
+                    .or(self.fallback_model.as_deref()),
             )?;
-            let llm = (self.llm_factory)(&provider, &model)?;
+            let mut binding =
+                crate::runner::scoped_llm::inherit_binding(Some(&provider), &model, parent);
+            if let Some(reference) = input.pointer("/llm/credential_ref").and_then(Value::as_str) {
+                binding.credential_ref = Some(reference.to_string());
+            }
+            let key = match &self.credentials {
+                Some(credentials) => {
+                    let (resolved, key) = credentials.resolve(&binding).await?;
+                    binding = resolved;
+                    key.unwrap_or_default()
+                }
+                None => self.api_key.clone(),
+            };
+            let llm = (self.llm_factory)(&binding.provider, &binding.model, &key)?;
             Ok(DeepWorkerInvoker::new(self.metered(llm, input, scope)))
         }
 
@@ -288,15 +336,17 @@ mod dw {
             session_id: &str,
             input: &Value,
         ) -> Result<Value> {
-            let invoker = self.build_invoker(
-                input,
-                &DispatchScope {
-                    tenant,
-                    env,
-                    target,
-                    operation,
-                },
-            )?;
+            let invoker = self
+                .build_invoker(
+                    input,
+                    &DispatchScope {
+                        tenant,
+                        env,
+                        target,
+                        operation,
+                    },
+                )
+                .await?;
             let deep_worker_tools = match &self.tools {
                 Some(ctx) => ctx.tools_for(tenant, env, target, operation, input).await,
                 None => None,
@@ -346,6 +396,33 @@ mod dw {
                 "output": outcome.output,
             }))
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn select_scoped_operala_handler_metered(
+        dispatch_env: Option<&str>,
+        credentials: crate::runner::scoped_llm::ScopedLlmCredentials,
+        base_url: Option<String>,
+        fallback_provider: Option<String>,
+        fallback_model: Option<String>,
+        tools: Option<Arc<OperalaToolContext>>,
+        billing_meter: Option<Arc<dyn greentic_aw_runtime::billing::BillingMeter>>,
+        project_id: Option<String>,
+    ) -> OperalaSelection {
+        if !super::operala_dispatch_in_process(dispatch_env) {
+            return OperalaSelection::Nats;
+        }
+        OperalaSelection::InProcess(Arc::new(
+            RuntimeOperalaNodeHandler::new(
+                String::new(),
+                base_url,
+                fallback_provider,
+                fallback_model,
+            )
+            .with_credentials(credentials)
+            .with_tool_context(tools)
+            .with_billing_meter(billing_meter, project_id),
+        ))
     }
 
     /// What the runtime should do with `operala.call` in this process.
@@ -446,6 +523,13 @@ mod dw {
             None => OperalaSelection::NoKey,
         }
     }
+    #[cfg(test)]
+    mod scoped_tests {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/runner/operala_scoped_tests.rs"
+        ));
+    }
 }
 
 #[cfg(feature = "operala-in-process")]
@@ -455,7 +539,7 @@ pub use dw::{
 };
 
 #[cfg(feature = "operala-in-process")]
-pub(crate) use dw::select_operala_handler_metered;
+pub(crate) use dw::select_scoped_operala_handler_metered;
 
 #[cfg(all(test, feature = "operala-in-process"))]
 pub(crate) use dw::DispatchScope;

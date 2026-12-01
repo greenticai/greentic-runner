@@ -36,6 +36,8 @@ mod aw {
     use anyhow::Result;
     use greentic_aw_runtime::CachingGraphProvider;
     use greentic_aw_runtime::HttpGraphProvider;
+    #[cfg(test)]
+    use greentic_aw_runtime::LlmProviderRef;
     use greentic_aw_runtime::ToolLedger;
     use greentic_aw_runtime::config_provider::InMemoryConfigProvider;
     use greentic_aw_runtime::error::{AgentError, ConfigError};
@@ -48,8 +50,8 @@ mod aw {
     use greentic_aw_runtime::state::{AgentStateStore, ChatMessage, ConversationState};
     use greentic_aw_runtime::tools::dispatch_tool_call;
     use greentic_aw_runtime::{
-        AgentConfig, AgentInput, AgentLimits, AgentOutput, AgentRuntime, LlmBackend,
-        LlmProviderRef, StepObserver, Telemetry, TenantContext, TokenMeter, ToolRef,
+        AgentConfig, AgentInput, AgentLimits, AgentOutput, AgentRuntime, LlmBackend, StepObserver,
+        Telemetry, TenantContext, TokenMeter, ToolRef,
     };
     use greentic_ext_runtime::ExtensionRuntime;
     use serde_json::{Value, json};
@@ -341,7 +343,7 @@ mod aw {
     /// `bundle_id`, `None` on the legacy tenant-only path). They feed only the
     /// pack-carried A2A tool source ([`graph_a2a_source`]) and, `tenant` and
     /// `secrets` only, the Chronicle-index knowledge mount ([`IndexMount`]);
-    /// the rest of this path keeps its env-only secrets, as before.
+    /// LLM calls and extension tools use that same scoped secrets manager.
     ///
     /// Bills every turn through `agent_node::resolve_billing_meter(None)` (the
     /// env-configured sink, or none); see [`build_graph_node_handler_metered`].
@@ -396,11 +398,19 @@ mod aw {
             checkpoint_store: checkpoint,
         } = build_aw_backends().await?;
 
-        // Process-level graph serve path has no per-tenant secrets context;
-        // tool secrets resolve from the env only. It likewise has no embedding
-        // host, so the ext LLM port falls back to the env-keyed `EnvLlmPort`.
+        // Graphs run in the same tenant/unit as single-turn workers. Resolve
+        // each turn's own LLM binding and expose the same scoped tool secrets.
+        let credentials = crate::runner::scoped_llm::ScopedLlmCredentials::new(
+            secrets.clone(),
+            tenant.clone(),
+            merged_agents.clone(),
+        );
         let ext_runtime = super::super::agent_node::build_ext_runtime(
-            std::sync::Arc::new(super::super::agent_node::EnvSecretsBackend),
+            std::sync::Arc::new(super::super::agent_node::StoreToolSecretsBackend::new(
+                secrets.clone(),
+                tenant.clone(),
+                unit.clone(),
+            )),
             None,
             None,
             // Process-level path: no embedding host, so no artifact port.
@@ -408,7 +418,7 @@ mod aw {
             None,
             &packs,
         )?;
-        let llm = super::super::agent_node::build_llm_backend(&ext_runtime);
+        let llm = credentials.backend(ext_runtime.clone());
         let telemetry = Arc::new(OtelTelemetry);
 
         let graph_count = graphs.len();
@@ -1294,11 +1304,11 @@ mod aw {
             return Ok(AgentConfig {
                 agent_id: agent_id.to_string(),
                 system_prompt: req.system_prompt.clone(),
-                llm: LlmProviderRef {
-                    provider: req.provider.clone().unwrap_or_else(|| "openai".into()),
-                    model: req.model.clone(),
-                    credential_ref: None,
-                },
+                llm: crate::runner::scoped_llm::inherit_binding(
+                    req.provider.as_deref(),
+                    &req.model,
+                    Some(&parent.llm),
+                ),
                 // Inherited capability surface.
                 tools: parent.tools.clone(),
                 guardrails: parent.guardrails.clone(),
@@ -1315,11 +1325,11 @@ mod aw {
             system_prompt: req.system_prompt.clone(),
             tools: map_tool_refs(&req.tools),
             guardrails: vec![],
-            llm: LlmProviderRef {
-                provider: req.provider.clone().unwrap_or_else(|| "openai".into()),
-                model: req.model.clone(),
-                credential_ref: None,
-            },
+            llm: crate::runner::scoped_llm::inherit_binding(
+                req.provider.as_deref(),
+                &req.model,
+                None,
+            ),
             limits: AgentLimits::default(),
             memory: None,
             knowledge: None,
@@ -1634,11 +1644,14 @@ mod aw {
             system_prompt: routing_system_prompt,
             tools: vec![],
             guardrails,
-            llm: LlmProviderRef {
-                provider: req.provider.clone().unwrap_or_else(|| "openai".into()),
-                model: req.model.clone(),
-                credential_ref: None,
-            },
+            llm: crate::runner::scoped_llm::inherit_binding(
+                req.provider.as_deref(),
+                &req.model,
+                req.agent_ref
+                    .as_ref()
+                    .and_then(|id| merged_agents.get(id))
+                    .map(|a| &a.llm),
+            ),
             limits: AgentLimits::default(),
             memory: None,
             knowledge: None,

@@ -552,9 +552,11 @@ mod tests {
             let scripted = Arc::clone(&llm);
             let handler = RuntimeOperalaNodeHandler::new("unused".into(), None, None, None)
                 .with_tool_context(Some(ctx))
-                .with_llm_factory(Arc::new(move |_provider: &str, _model: &str| {
-                    Ok(Arc::clone(&scripted) as Arc<dyn greentic_llm::LlmProvider>)
-                }));
+                .with_llm_factory(Arc::new(
+                    move |_provider: &str, _model: &str, _key: &str| {
+                        Ok(Arc::clone(&scripted) as Arc<dyn greentic_llm::LlmProvider>)
+                    },
+                ));
 
             let out = handler
                 .execute(
