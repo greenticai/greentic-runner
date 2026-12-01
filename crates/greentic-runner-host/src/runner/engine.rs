@@ -3408,7 +3408,9 @@ impl FlowEngine {
             // branch handle it. Nodes without such a route keep the historical
             // hard-fail, so this is purely additive.
             if call.has_error_route {
-                return Ok(NodeOutput::errored(value));
+                return Ok(NodeOutput::errored(normalize_component_failure(
+                    value, &code, &message,
+                )));
             }
             bail!(
                 "component {} failed: {}: {}",
@@ -4900,20 +4902,26 @@ fn outcome_meta(output: &Value) -> Value {
 
 fn component_error(value: &Value) -> Option<(String, String)> {
     let obj = value.as_object()?;
-    let ok = obj.get("ok").and_then(Value::as_bool)?;
-    if ok {
+    if obj.get("ok").and_then(Value::as_bool) != Some(false) {
         return None;
     }
-    let err = obj.get("error")?.as_object()?;
-    let code = err
-        .get("code")
+    let error = obj.get("error");
+    let code = error
+        .and_then(|e| e.get("code"))
         .and_then(Value::as_str)
         .unwrap_or("component_error");
-    let message = err
-        .get("message")
+    let message = error
         .and_then(Value::as_str)
+        .or_else(|| error.and_then(|e| e.get("message")).and_then(Value::as_str))
         .unwrap_or("component reported error");
     Some((code.to_string(), message.to_string()))
+}
+
+fn normalize_component_failure(mut value: Value, code: &str, message: &str) -> Value {
+    if !value.get("error").is_some_and(Value::is_object) {
+        value["error"] = json!({"code":code,"message":message});
+    }
+    value
 }
 
 /// MCP tool-error wire shape from greentic-mcp-generator's `tool_error_with_status`:
@@ -11437,6 +11445,38 @@ mod tests {
     /// "flow node failed" default here regardless of what the component said.
     /// `errored_output_preserves_meta_error_alongside_outcome` above only covers the
     /// outcome+error combination; this covers the far more common outcome-less one.
+    #[test]
+    fn string_component_failure_is_detected_and_reaches_the_error_card() {
+        let value = json!({"ok":false,"error":"unsupported op: jsonpath_query"});
+        let (code, message) =
+            component_error(&value).expect("ok:false must never be a successful empty result");
+        let errored = NodeOutput::errored(normalize_component_failure(value, &code, &message));
+        let flow = HostFlow {
+            id: "flow.test".into(),
+            start: None,
+            nodes: IndexMap::new(),
+            vars_init: JsonMap::new(),
+            required_vars: vec![],
+            slot_schema: None,
+        };
+        let routes =
+            json!([{"condition":"event == \"on_error\"","to":"error_card"},{"to":"dashboard"}]);
+        let state = ExecutionState::new(json!({}));
+        let current = NodeId::from_str("query").unwrap();
+        match evaluate_custom_routing(&routes, &errored, &state, &flow, &current) {
+            CustomRoutingDecision::Next(id) => assert_eq!(id.as_str(), "error_card"),
+            other => panic!("expected error card, got {other:?}"),
+        }
+        let nodes = HashMap::from([("query".into(), errored)]);
+        let surfaced = lift_first_node_error_from_nodes(json!({}), &nodes);
+        assert_eq!(
+            surfaced["metadata"]["error_message"],
+            "unsupported op: jsonpath_query"
+        );
+        assert!(component_error(&json!({"ok":true,"result":[]})).is_none());
+        assert!(component_error(&json!({"ok":false})).is_some());
+    }
+
     #[test]
     fn component_error_routed_failure_surfaces_real_message_via_lift() {
         let errored = NodeOutput::errored(json!({
