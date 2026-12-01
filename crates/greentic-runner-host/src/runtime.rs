@@ -1466,23 +1466,13 @@ impl TenantRuntime {
                 tracing::info!("DwAgent runtime wired into FlowEngine");
             }
 
-            // In-process deep-worker runtime for `operala.call` nodes
-            // (`operala-in-process`; `desktop-agent-ephemeral` implies it, so
-            // the designer's offline Test-chat sidecar keeps it). Reuses the
-            // exact key-resolution policy the
-            // in-process dw.agent LLM backend uses (env key wins; otherwise
-            // the first agent's `llm.credential_ref` resolved from the
-            // per-tenant secrets store), then builds a
-            // `greentic_llm::RigBackend` — the same OpenAI-compatible,
-            // multi-provider client `GreenticLlmBackend` uses for dw.agent —
-            // and wraps it in `DeepWorkerInvoker`. No handler is wired (and
-            // `operala.call` falls back to the NATS `RemoteDispatchHandler`,
-            // failing without it) when no LLM key resolves or the provider
-            // fails to build.
+            // Resolve the selected deep worker's provider/model/credential per
+            // dispatch. A startup key shared across workers can belong to the
+            // wrong provider, and keyless providers need no startup API key.
             #[cfg(feature = "operala-in-process")]
             {
                 use crate::runner::operala_node::{
-                    OPERALA_DISPATCH_ENV, OperalaSelection, select_operala_handler_metered,
+                    OPERALA_DISPATCH_ENV, OperalaSelection, select_scoped_operala_handler_metered,
                 };
                 use crate::runner::operala_tools::OperalaToolContext;
 
@@ -1514,62 +1504,28 @@ impl TenantRuntime {
                     }
                 };
 
-                // Provider/model are resolved PER WORKER from each
-                // `operala.call` node's `input.llm` binding (stamped by
-                // greentic-dw-authoring for authored deep-worker packs); the
-                // handler builds the LLM per dispatch. For a node that carries
-                // NO `input.llm` — e.g. an operala.call synthesized at runtime
-                // for a dw.agent's chronicle knowledge/memory retrieval — fall
-                // back to the agent's OWN configured provider/model (the same
-                // `operala_agents` the api_key is resolved from). The
-                // process-level env still OVERRIDES both. Only when neither the
-                // node, the agent config, nor the env carries a provider/model
-                // does the dispatch error explicitly.
-                let agent_llm = operala_agents
-                    .values()
-                    .map(|agent| &agent.llm)
-                    .find(|llm| !llm.provider.trim().is_empty() && !llm.model.trim().is_empty());
+                // Explicit node bindings win; otherwise the handler resolves
+                // its named agent. The process environment is the legacy fallback.
                 let fallback_provider = std::env::var("GREENTIC_LLM_PROVIDER")
                     .ok()
-                    .filter(|value| !value.trim().is_empty())
-                    .or_else(|| agent_llm.map(|llm| llm.provider.clone()));
+                    .filter(|value| !value.trim().is_empty());
                 let fallback_model = std::env::var("GREENTIC_LLM_MODEL")
                     .ok()
-                    .filter(|value| !value.trim().is_empty())
-                    .or_else(|| agent_llm.map(|llm| llm.model.clone()));
+                    .filter(|value| !value.trim().is_empty());
                 let base_url = std::env::var("GREENTIC_LLM_BASE_URL")
                     .ok()
                     .filter(|value| !value.trim().is_empty());
 
-                // Same key policy the in-process dw.agent backend uses: an
-                // agent's explicit `llm.credential_ref` (per-tenant secrets
-                // store) wins; the process-wide env key is only the fallback.
-                let key_secrets = &secrets_manager;
-                let key_tenant = config.tenant.as_str();
-                let key_agents = &operala_agents;
-                let resolve_key = move || async move {
-                    let store_key = crate::runner::agent_node::resolve_in_process_llm_key(
-                        key_secrets,
-                        key_tenant,
-                        key_agents,
-                    )
-                    .await;
-                    store_key.or_else(|| {
-                        std::env::var("GREENTIC_LLM_API_KEY")
-                            .ok()
-                            .filter(|value| !value.trim().is_empty())
-                            .or_else(|| {
-                                std::env::var("OPENAI_API_KEY")
-                                    .ok()
-                                    .filter(|value| !value.trim().is_empty())
-                            })
-                    })
-                };
+                let credentials = crate::runner::scoped_llm::ScopedLlmCredentials::new(
+                    Arc::clone(&secrets_manager),
+                    config.tenant.clone(),
+                    operala_agents.clone(),
+                );
 
                 let dispatch_env = std::env::var(OPERALA_DISPATCH_ENV).ok();
-                match select_operala_handler_metered(
+                match select_scoped_operala_handler_metered(
                     dispatch_env.as_deref(),
-                    resolve_key,
+                    credentials,
                     base_url,
                     fallback_provider,
                     fallback_model,
@@ -1578,9 +1534,7 @@ impl TenantRuntime {
                     // as dw.agent, attributed to the same unit.
                     billing_meter.clone(),
                     agent_project_id.clone(),
-                )
-                .await
-                {
+                ) {
                     OperalaSelection::InProcess(handler) => {
                         engine.set_operala_node_handler(handler);
                         tracing::info!(

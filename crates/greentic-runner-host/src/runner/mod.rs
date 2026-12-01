@@ -68,6 +68,8 @@ pub mod operala_node;
 pub mod operala_tools;
 pub mod playbook_invoker;
 pub mod playbook_turn;
+#[cfg(feature = "agentic-worker")]
+pub(crate) mod scoped_llm;
 // Bills an in-process deep worker's own reasoning-loop LLM calls.
 #[cfg(feature = "operala-in-process")]
 pub(crate) mod metered_llm;

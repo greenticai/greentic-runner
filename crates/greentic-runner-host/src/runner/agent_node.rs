@@ -1028,7 +1028,7 @@ mod aw {
     /// silently authenticates as the wrong account. `None` on the legacy
     /// tenant-only path and the process-level serve path, where there is no unit
     /// to scope by.
-    struct StoreToolSecretsBackend {
+    pub(crate) struct StoreToolSecretsBackend {
         secrets: crate::secrets::DynSecretsManager,
         tenant: String,
         env: String,
@@ -1036,7 +1036,7 @@ mod aw {
     }
 
     impl StoreToolSecretsBackend {
-        fn new(
+        pub(crate) fn new(
             secrets: crate::secrets::DynSecretsManager,
             tenant: String,
             unit: Option<String>,
@@ -1689,7 +1689,7 @@ mod aw {
     ///
     /// `None` — nothing named a provider anywhere — is treated as
     /// key-requiring, because the historical default is OpenAI.
-    pub(super) fn provider_requires_api_key(provider: Option<&str>) -> bool {
+    pub(crate) fn provider_requires_api_key(provider: Option<&str>) -> bool {
         let Some(provider) = provider.map(str::trim).filter(|p| !p.is_empty()) else {
             return true;
         };
@@ -6379,9 +6379,10 @@ pub use aw::{build_agent_node_handler_ephemeral, build_agent_node_wiring_ephemer
 
 #[cfg(feature = "agentic-worker")]
 pub(crate) use aw::{
-    EnvSecretsBackend, attachments_from_flow_input, build_agent_node_wiring_metered,
-    build_ext_runtime, build_llm_backend, component_source_from_packs, mcp_secrets_manager,
-    mcp_source_from_env, text_with_skipped_notices,
+    EnvSecretsBackend, StoreToolSecretsBackend, attachments_from_flow_input,
+    build_agent_node_wiring_metered, build_ext_runtime, component_source_from_packs,
+    in_process_llm_backend_with_key, mcp_secrets_manager, mcp_source_from_env,
+    provider_requires_api_key, text_with_skipped_notices,
 };
 
 #[cfg(feature = "desktop-agent-ephemeral")]
@@ -6401,13 +6402,6 @@ pub(crate) use aw::build_agent_node_wiring_ephemeral_metered;
 // `greentic_llm::ProviderKind`, which is only pulled in by that feature).
 #[cfg(feature = "greentic-llm-backend")]
 pub(crate) use aw::{complete_on_thread, first_declared_llm_agent, port_request_to_llm_request};
-
-// Only consumed by `runtime.rs`'s in-process operala.call wiring, which is
-// itself gated behind `operala-in-process` — re-exporting unconditionally
-// under plain `agentic-worker` would trip `unused_imports` on builds that have
-// `agentic-worker` without `operala-in-process`.
-#[cfg(feature = "operala-in-process")]
-pub(crate) use aw::resolve_in_process_llm_key;
 
 // flow_source_from_packs is used only inside the aw module (build_runtime_handler_with_stores
 // + tests) so it stays pub(crate) there without a top-level re-export.
