@@ -6,16 +6,29 @@
 
 const SOURCE: &str = include_str!("runtime.rs");
 
-/// The text of the call starting at the first `needle`, up to its `.await`.
+/// The complete call, including synchronous builders and nested arguments.
 fn call_text(needle: &str) -> &'static str {
     let start = SOURCE
         .find(needle)
         .unwrap_or_else(|| panic!("runtime.rs no longer calls `{needle}`"));
     let rest = &SOURCE[start..];
-    let end = rest
-        .find(".await")
-        .unwrap_or_else(|| panic!("`{needle}` call has no `.await`"));
-    &rest[..end]
+    let open = rest
+        .find('(')
+        .expect("builder call has an opening parenthesis");
+    let mut depth = 0usize;
+    for (offset, ch) in rest[open..].char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &rest[..open + offset + 1];
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("`{needle}` call has no closing parenthesis");
 }
 
 #[test]
@@ -41,7 +54,7 @@ fn every_agentic_worker_builder_receives_the_resolved_meter() {
         "build_agent_node_wiring_metered(",
         "build_agent_node_wiring_ephemeral_metered(",
         "build_graph_node_handler_metered(",
-        "select_operala_handler_metered(",
+        "select_scoped_operala_handler_metered(",
     ] {
         let call = call_text(needle);
         assert!(
