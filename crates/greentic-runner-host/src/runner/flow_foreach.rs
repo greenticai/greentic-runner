@@ -1,6 +1,7 @@
 //! Bounded sequential child-flow iteration. Input validation completes before
-//! the first child runs; per-item failures remain data, so a parent retry cannot
-//! repeat already completed children. This owns iteration, not pricing policy.
+//! the first child runs; per-item failures remain data instead of forcing a
+//! whole-batch retry. The existing outer turn-retry policy is unchanged.
+//! This owns iteration, not pricing policy.
 use anyhow::{Result, bail};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};

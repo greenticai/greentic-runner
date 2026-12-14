@@ -40,3 +40,6 @@ Pricing selection, decimal arithmetic, currency checks and aggregation belong
 to deterministic calculation components in the child/parent flows. This native
 operation does not calculate a price, combine currencies, create business
 records or decide discount policy.
+
+The existing outer turn-retry policy is unchanged. Child flows with external
+effects still need idempotency; handled item failures do not force a batch retry.
