@@ -212,6 +212,8 @@ struct HostFlow {
     /// `from_flow_collects_required_vars` in the meantime.
     #[allow(dead_code)]
     required_vars: Vec<String>,
+    /// All declared parameter names, including optional parameters without defaults.
+    input_vars: Vec<String>,
     /// Flow-level slot definitions extracted from `metadata.extra["greentic.slot_schema"]`.
     /// Injected into slot-extractor component invocations at dispatch time (Phase D).
     slot_schema: Option<Value>,
@@ -1263,6 +1265,15 @@ impl FlowEngine {
         let flow_ir = self.get_or_load_flow(ctx.pack_id, ctx.flow_id).await?;
         let mut state = ExecutionState::new(input);
         state.history = self.load_conversation_history(ctx);
+        // Bind only declared parameters, before defaults and required checks.
+        // Unknown activity fields must never become flow variables implicitly.
+        if let Some(input) = state.entry.as_object() {
+            for name in &flow_ir.input_vars {
+                if let Some(value) = input.get(name) {
+                    state.vars.insert(name.clone(), value.clone());
+                }
+            }
+        }
         let missing = seed_vars_and_collect_missing_required(
             &flow_ir.vars_init,
             &flow_ir.required_vars,
@@ -5522,6 +5533,13 @@ impl From<Flow> for HostFlow {
                     .collect::<JsonMap<String, Value>>()
             })
             .unwrap_or_default();
+        let input_vars = value
+            .metadata
+            .extra
+            .get("vars_init")
+            .and_then(Value::as_object)
+            .map(|declarations| declarations.keys().cloned().collect())
+            .unwrap_or_default();
         let required_vars = value
             .metadata
             .extra
@@ -5550,6 +5568,7 @@ impl From<Flow> for HostFlow {
             nodes,
             vars_init,
             required_vars,
+            input_vars,
             slot_schema,
         }
     }
@@ -10238,6 +10257,7 @@ mod tests {
             nodes: IndexMap::new(),
             vars_init: JsonMap::new(),
             required_vars: Vec::new(),
+            input_vars: Vec::new(),
             slot_schema: None,
         }
     }
@@ -10333,6 +10353,7 @@ mod tests {
             nodes: IndexMap::new(),
             vars_init: JsonMap::new(),
             required_vars: Vec::new(),
+            input_vars: Vec::new(),
             slot_schema: None,
         };
         let current_node = NodeId::from_str("current").unwrap();
@@ -11005,6 +11026,7 @@ mod tests {
             nodes: IndexMap::new(),
             vars_init: JsonMap::new(),
             required_vars: Vec::new(),
+            input_vars: Vec::new(),
             slot_schema: None,
         };
         let current = NodeId::from_str("current").unwrap();
@@ -11037,6 +11059,7 @@ mod tests {
             nodes: IndexMap::new(),
             vars_init: JsonMap::new(),
             required_vars: Vec::new(),
+            input_vars: Vec::new(),
             slot_schema: None,
         };
         let current = NodeId::from_str("current").unwrap();
@@ -11347,6 +11370,7 @@ mod tests {
             nodes: IndexMap::new(),
             vars_init: JsonMap::new(),
             required_vars: Vec::new(),
+            input_vars: Vec::new(),
             slot_schema: None,
         };
         let current = NodeId::from_str("current").unwrap();
@@ -11384,6 +11408,7 @@ mod tests {
             nodes: IndexMap::new(),
             vars_init: JsonMap::new(),
             required_vars: Vec::new(),
+            input_vars: Vec::new(),
         };
         let current = NodeId::from_str("gate").unwrap();
         let state = ExecutionState::new(json!({}));
@@ -11420,6 +11445,7 @@ mod tests {
             nodes: IndexMap::new(),
             vars_init: JsonMap::new(),
             required_vars: Vec::new(),
+            input_vars: Vec::new(),
             slot_schema: None,
         };
         let current = NodeId::from_str("current").unwrap();
@@ -11451,6 +11477,7 @@ mod tests {
             nodes: IndexMap::new(),
             vars_init: JsonMap::new(),
             required_vars: Vec::new(),
+            input_vars: Vec::new(),
             slot_schema: None,
         };
         let current = NodeId::from_str("current").unwrap();
@@ -11520,6 +11547,7 @@ mod tests {
             nodes: IndexMap::new(),
             vars_init: JsonMap::new(),
             required_vars: vec![],
+            input_vars: Vec::new(),
             slot_schema: None,
         };
         let routes =
@@ -11601,6 +11629,7 @@ mod tests {
             nodes: IndexMap::new(),
             vars_init: JsonMap::new(),
             required_vars: Vec::new(),
+            input_vars: Vec::new(),
             slot_schema: None,
         };
         let current = NodeId::from_str("current").unwrap();
@@ -11755,6 +11784,7 @@ mod tests {
             nodes: IndexMap::new(),
             vars_init: JsonMap::new(),
             required_vars: Vec::new(),
+            input_vars: Vec::new(),
             slot_schema: None,
         };
         let current = NodeId::from_str("current").unwrap();
@@ -12400,10 +12430,13 @@ mod tests {
         let flow = flow_with_extra(serde_json::json!({
             "vars_init": {
                 "region":  { "type": "string", "default": "us-east-1" },
-                "counter": { "type": "number", "default": 0 }
+                "counter": { "type": "number", "default": 0 },
+                "optional": { "type": "string" }
             }
         }));
         let host: HostFlow = HostFlow::from(flow);
+        assert!(host.input_vars.iter().any(|name| name == "optional"));
+        assert!(!host.vars_init.contains_key("optional"));
         assert_eq!(
             host.vars_init.get("region"),
             Some(&serde_json::json!("us-east-1"))
@@ -13513,6 +13546,7 @@ mod tests {
             nodes,
             vars_init: JsonMap::new(),
             required_vars: Vec::new(),
+            input_vars: Vec::new(),
         }
     }
 
@@ -14937,6 +14971,7 @@ mod tests {
             nodes,
             vars_init: JsonMap::new(),
             required_vars: Vec::new(),
+            input_vars: Vec::new(),
         }
     }
 

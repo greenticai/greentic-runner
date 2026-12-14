@@ -18,7 +18,9 @@ price_products:
     - to: aggregate
 ```
 
-Each item must be an object of child inputs. Item fields override shared input
+Each item must be an object of child inputs. Declared child parameters are bound
+from that input before defaults and required-parameter checks, including optional
+parameters without defaults. Undeclared input fields do not become variables. Item fields override shared input
 fields. All inputs and the resource limit are checked before any child runs.
 The default limit is 1,000, with a ceiling of 10,000. This is a resource bound,
 not an assumed collection size. Nested iterations share a 10,000-item budget

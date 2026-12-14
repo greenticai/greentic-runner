@@ -61,6 +61,7 @@ fn incomplete(output: &Value) -> bool {
         || failed(&output["calculation_status"])
         || output.pointer("/metadata/error_kind").is_some()
         || output.get("result").is_some_and(incomplete)
+        || output.get("output").is_some_and(incomplete)
         || output
             .as_array()
             .is_some_and(|items| items.iter().any(incomplete))
@@ -205,16 +206,19 @@ mod tests {
 
     #[tokio::test]
     async fn structured_incomplete_and_stop_policy_are_explicit() {
-        let mut input = call(vec![json!({}), json!({})]);
-        input.continue_on_error = false;
-        let output = collect(input, |_| async {
-            Ok(json!({"result":{"calculation_status":"incomplete"}}))
-        })
-        .await
-        .unwrap();
-        assert_eq!(output["status"], "incomplete");
-        assert_eq!(output["processed_count"], 1);
-        assert_eq!(output["unprocessed_count"], 1);
+        for child in [
+            json!({"result":{"calculation_status":"incomplete"}}),
+            json!({"result":{"output":{"calculation_status":"incomplete"}}}),
+        ] {
+            let mut input = call(vec![json!({}), json!({})]);
+            input.continue_on_error = false;
+            let output = collect(input, |_| std::future::ready(Ok(child.clone())))
+                .await
+                .unwrap();
+            assert_eq!(output["status"], "incomplete");
+            assert_eq!(output["processed_count"], 1);
+            assert_eq!(output["unprocessed_count"], 1);
+        }
     }
 
     #[tokio::test]

@@ -95,3 +95,42 @@ async fn flow_foreach_collects_runtime_failures_for_every_identifiable_input() {
         assert_eq!(output.output["items"][1]["input"]["product_id"], "b");
     }
 }
+
+#[tokio::test]
+async fn flow_foreach_binds_declared_child_parameters_before_defaults_and_required_checks() {
+    let engine = jump_test_engine();
+    let mut child = host_flow_for_test("price", &["calculate"], Some("calculate"));
+    child.input_vars = vec!["product_id".into(), "quantity".into(), "currency".into()];
+    child.required_vars = vec!["product_id".into()];
+    child.vars_init.insert("currency".into(), json!("USD"));
+    child.nodes.values_mut().next().unwrap().payload_expr = json!({
+        "product_id":"{{vars.product_id}}", "quantity":"{{vars.quantity}}", "currency":"{{vars.currency}}", "variables":"{{vars}}"
+    });
+    engine.flow_cache.write().insert(
+        FlowKey {
+            pack_id: "test-pack".into(),
+            flow_id: "price".into(),
+        },
+        child,
+    );
+    engine.flow_cache.write().insert(
+        FlowKey {
+            pack_id: "test-pack".into(),
+            flow_id: "solution".into(),
+        },
+        parent(
+            vec![json!({"product_id":"p1","quantity":3,"untrusted":true})],
+            "price",
+        ),
+    );
+    let result = engine
+        .execute(jump_ctx("solution"), json!({}))
+        .await
+        .unwrap();
+    assert_eq!(result.output["status"], "complete");
+    let output = &result.output["items"][0]["output"][0];
+    assert_eq!(output["product_id"], "p1");
+    assert_eq!(output["quantity"], 3);
+    assert_eq!(output["currency"], "QAR");
+    assert!(output["variables"].get("untrusted").is_none());
+}
