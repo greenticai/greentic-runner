@@ -38,6 +38,7 @@ pub(crate) mod ext_llm_port;
 #[cfg(feature = "agentic-worker")]
 pub mod ext_artifact_port;
 pub mod flow_adapter;
+mod flow_foreach;
 #[cfg(feature = "agentic-worker")]
 pub mod flow_invoker;
 pub mod graph_node;

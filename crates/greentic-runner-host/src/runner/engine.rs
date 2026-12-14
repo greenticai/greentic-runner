@@ -353,6 +353,7 @@ enum NodeKind {
     },
     ProviderInvoke,
     FlowCall,
+    FlowForEach,
     /// Hand the turn over to another flow and do NOT come back.
     ///
     /// [`FlowCall`] is a subroutine: it awaits the callee and turns a
@@ -1695,6 +1696,21 @@ impl FlowEngine {
                 .execute_flow_call(ctx, payload)
                 .await
                 .map(DispatchOutcome::complete),
+            NodeKind::FlowForEach => {
+                let call: super::flow_foreach::ForEach =
+                    serde_json::from_value(payload).context("invalid payload for flow.foreach")?;
+                let flow_id = call.flow_id.clone();
+                super::flow_foreach::collect(call, |input| {
+                    let flow_id = flow_id.clone();
+                    async move {
+                        self.execute_flow_call(ctx, json!({"flow_id": flow_id, "input": input}))
+                            .await
+                            .map(|output| output.payload)
+                    }
+                })
+                .await
+                .map(|output| DispatchOutcome::complete(NodeOutput::new(output)))
+            }
             NodeKind::FlowGoto => execute_flow_goto(payload),
             NodeKind::ProviderInvoke => self
                 .execute_provider_invoke(ctx, node_id, state, payload, event)
@@ -5595,6 +5611,7 @@ impl From<Node> for HostNode {
         } else {
             match component_ref.as_str() {
                 "flow.call" => NodeKind::FlowCall,
+                "flow.foreach" => NodeKind::FlowForEach,
                 "flow.goto" => NodeKind::FlowGoto,
                 "provider.invoke" => NodeKind::ProviderInvoke,
                 "session.wait" => NodeKind::Wait,
@@ -5683,6 +5700,7 @@ impl From<Node> for HostNode {
             NodeKind::PackComponent { component_ref } => component_ref.clone(),
             NodeKind::ProviderInvoke => "provider.invoke".to_string(),
             NodeKind::FlowCall => "flow.call".to_string(),
+            NodeKind::FlowForEach => "flow.foreach".to_string(),
             NodeKind::FlowGoto => "flow.goto".to_string(),
             NodeKind::BuiltinEmit { kind } => emit_ref_from_kind(kind),
             NodeKind::BuiltinStateGet => "state.get".to_string(),
@@ -7027,6 +7045,7 @@ mod tests {
 
             NodeKind::ProviderInvoke => Some("provider.invoke"),
             NodeKind::FlowCall => Some("flow.call"),
+            NodeKind::FlowForEach => Some("flow.foreach"),
             NodeKind::FlowGoto => Some("flow.goto"),
             NodeKind::BuiltinStateGet => Some("state.get"),
             NodeKind::BuiltinStateSet => Some("state.set"),
@@ -7052,6 +7071,7 @@ mod tests {
         for key in [
             "provider.invoke",
             "flow.call",
+            "flow.foreach",
             "flow.goto",
             "state.get",
             "state.set",
@@ -9566,7 +9586,7 @@ mod tests {
         );
     }
 
-    fn host_flow_for_test(
+    pub(super) fn host_flow_for_test(
         flow_id: &str,
         node_ids: &[&str],
         default_start: Option<&str>,
@@ -9608,7 +9628,7 @@ mod tests {
         })
     }
 
-    fn jump_test_engine() -> FlowEngine {
+    pub(super) fn jump_test_engine() -> FlowEngine {
         let target_flow = host_flow_for_test("flow.target", &["node-a", "node-b"], None);
         FlowEngine {
             packs: Vec::new(),
@@ -9650,7 +9670,7 @@ mod tests {
         }
     }
 
-    fn jump_ctx<'a>(flow_id: &'a str) -> FlowContext<'a> {
+    pub(super) fn jump_ctx<'a>(flow_id: &'a str) -> FlowContext<'a> {
         FlowContext {
             tenant: "demo",
             pack_id: "test-pack",
@@ -15815,3 +15835,7 @@ impl From<FlowRetryConfig> for RetryConfig {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "flow_foreach_engine_tests.rs"]
+mod foreach_engine_tests;
