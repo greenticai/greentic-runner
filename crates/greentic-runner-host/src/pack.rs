@@ -2668,7 +2668,7 @@ impl PackRuntime {
         let ctx = self.direct_flow_ctx(&pack, flow_id, caller_block.as_ref());
         // `ctx.session_id` stays `None` on purpose; a `dw.agent` in this flow
         // reads its session from the frame (`nested_flow::agent_session_for`).
-        crate::runner::nested_flow::scope(frame, engine.execute(ctx, input)).await
+        crate::runner::nested_flow::scope(frame, engine.execute_with_inputs(ctx, input)).await
     }
 
     #[allow(dead_code)]

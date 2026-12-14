@@ -38,6 +38,7 @@ pub(crate) mod ext_llm_port;
 #[cfg(feature = "agentic-worker")]
 pub mod ext_artifact_port;
 pub mod flow_adapter;
+mod flow_foreach;
 #[cfg(feature = "agentic-worker")]
 pub mod flow_invoker;
 pub mod graph_node;
@@ -81,6 +82,8 @@ pub mod remote_dispatch;
 pub mod runtime_ext;
 pub mod runtime_session_resumer;
 pub mod schema_validator;
+#[cfg(feature = "agentic-worker")]
+mod sorla_list_all;
 #[cfg(feature = "agentic-worker")]
 pub(crate) mod sorla_node;
 pub mod sorla_pack_routes;
