@@ -396,6 +396,7 @@ enum NodeKind {
     SorlaCall {
         target: String,
     },
+    SorlaListAll,
     /// Native runtime-dispatch node for the Operala runtime. Mirrors
     /// [`SorlaCall`] but routes to the `"operala"` runtime name.
     OperalaCall {
@@ -1994,6 +1995,22 @@ impl FlowEngine {
                 .execute_dw_agent_graph(ctx, graph_id, payload)
                 .await
                 .map(DispatchOutcome::complete),
+            NodeKind::SorlaListAll => {
+                let target = payload
+                    .get("target")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| anyhow!("sorla.list_all requires target"))?
+                    .to_string();
+                self.execute_sorla_call(
+                    ctx,
+                    node_id,
+                    &target,
+                    payload,
+                    node_has_error_route(&node.routing),
+                    true,
+                )
+                .await
+            }
             NodeKind::SorlaCall { target } => {
                 self.execute_sorla_call(
                     ctx,
@@ -2001,6 +2018,7 @@ impl FlowEngine {
                     target,
                     payload,
                     node_has_error_route(&node.routing),
+                    false,
                 )
                 .await
             }
@@ -2221,6 +2239,7 @@ impl FlowEngine {
         target: &str,
         payload: Value,
         has_error_route: bool,
+        paginate: bool,
     ) -> Result<DispatchOutcome> {
         // Caller identity for a route-document call (never sent over NATS):
         // `flow:<flow id>/<node id>`, mirroring the shape SP1's fixed
@@ -2228,15 +2247,27 @@ impl FlowEngine {
         let caller = format!("flow:{}/{node_id}", ctx.flow_id);
         let http_result = match self.mcp_secrets_for_dispatch() {
             Some(secrets) => {
-                crate::runner::sorla_node::execute_sorla_http(
-                    &*secrets,
-                    ctx.tenant,
-                    self.mcp_credential_unit(),
-                    target,
-                    &payload,
-                    &caller,
-                )
-                .await
+                if paginate {
+                    crate::runner::sorla_list_all::execute(
+                        &*secrets,
+                        ctx.tenant,
+                        self.mcp_credential_unit(),
+                        target,
+                        &payload,
+                        &caller,
+                    )
+                    .await
+                } else {
+                    crate::runner::sorla_node::execute_sorla_http(
+                        &*secrets,
+                        ctx.tenant,
+                        self.mcp_credential_unit(),
+                        target,
+                        &payload,
+                        &caller,
+                    )
+                    .await
+                }
             }
             // No secrets manager configured at all: a route document can
             // never resolve, which is exactly the "no route document" case.
@@ -2254,6 +2285,10 @@ impl FlowEngine {
                     has_error_route,
                 )))
             }
+            Ok(None) if paginate => sorla_failure(
+                "sorla.list_all requires an HTTP route document",
+                has_error_route,
+            ),
             Ok(None) if self.remote_dispatch_configured() => {
                 self.execute_remote_dispatch(ctx, "sorla", target, payload, false)
                     .await
@@ -2283,7 +2318,11 @@ impl FlowEngine {
         target: &str,
         payload: Value,
         _has_error_route: bool,
+        paginate: bool,
     ) -> Result<DispatchOutcome> {
+        if paginate {
+            bail!("sorla.list_all requires agentic-worker HTTP support");
+        }
         self.execute_remote_dispatch(ctx, "sorla", target, payload, false)
             .await
     }
@@ -5642,6 +5681,7 @@ impl From<Node> for HostNode {
                 "dw.agent_graph" => NodeKind::DwAgentGraph {
                     graph_id: raw_operation.clone().unwrap_or_default(),
                 },
+                "sorla.list_all" => NodeKind::SorlaListAll,
                 "sorla.call" => NodeKind::SorlaCall {
                     target: raw_operation.clone().unwrap_or_default(),
                 },
@@ -5709,6 +5749,7 @@ impl From<Node> for HostNode {
             NodeKind::Wait => "session.wait".to_string(),
             NodeKind::DwAgent { .. } => "dw.agent".to_string(),
             NodeKind::DwAgentGraph { .. } => "dw.agent_graph".to_string(),
+            NodeKind::SorlaListAll => "sorla.list_all".to_string(),
             NodeKind::SorlaCall { .. } => "sorla.call".to_string(),
             NodeKind::OperalaCall { .. } => "operala.call".to_string(),
             NodeKind::AgenticCall { .. } => "agentic.call".to_string(),
@@ -7055,6 +7096,7 @@ mod tests {
             NodeKind::Wait => Some("session.wait"),
             NodeKind::DwAgent { .. } => Some("dw.agent"),
             NodeKind::DwAgentGraph { .. } => Some("dw.agent_graph"),
+            NodeKind::SorlaListAll => Some("sorla.list_all"),
             NodeKind::SorlaCall { .. } => Some("sorla.call"),
             NodeKind::OperalaCall { .. } => Some("operala.call"),
             NodeKind::AgenticCall { .. } => Some("agentic.call"),
@@ -7080,6 +7122,7 @@ mod tests {
             "dw.agent",
             "dw.agent_graph",
             "sorla.call",
+            "sorla.list_all",
             "operala.call",
             "agentic.call",
             "telco-x.call",

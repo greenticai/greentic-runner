@@ -62,6 +62,7 @@ const NATIVE_OP_KEYS: &[&str] = &[
     "dw.agent",
     "dw.agent_graph",
     "sorla.call",
+    "sorla.list_all",
     "operala.call",
     "agentic.call",
     "telco-x.call",

@@ -83,6 +83,8 @@ pub mod runtime_ext;
 pub mod runtime_session_resumer;
 pub mod schema_validator;
 #[cfg(feature = "agentic-worker")]
+mod sorla_list_all;
+#[cfg(feature = "agentic-worker")]
 pub(crate) mod sorla_node;
 pub mod sorla_pack_routes;
 #[cfg(feature = "agentic-worker")]
