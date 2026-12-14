@@ -1054,7 +1054,17 @@ impl FlowEngine {
     }
 
     pub async fn execute(&self, ctx: FlowContext<'_>, input: Value) -> Result<FlowExecution> {
-        self.execute_with_entry(ctx, input, None).await
+        self.execute_with_entry(ctx, input, None, false).await
+    }
+
+    /// Explicit flow-call/tool arguments may fill declared parameters. Ordinary
+    /// ingress data must not override operator-configured flow variables.
+    pub(crate) async fn execute_with_inputs(
+        &self,
+        ctx: FlowContext<'_>,
+        input: Value,
+    ) -> Result<FlowExecution> {
+        self.execute_with_entry(ctx, input, None, true).await
     }
 
     /// Execute a flow whose cursor starts at `entry_node` instead of the flow's
@@ -1079,7 +1089,7 @@ impl FlowEngine {
         input: Value,
         entry_node: &str,
     ) -> Result<FlowExecution> {
-        self.execute_with_entry(ctx, input, Some(entry_node.to_string()))
+        self.execute_with_entry(ctx, input, Some(entry_node.to_string()), false)
             .await
     }
 
@@ -1088,6 +1098,7 @@ impl FlowEngine {
         ctx: FlowContext<'_>,
         input: Value,
         entry_node: Option<String>,
+        bind_inputs: bool,
     ) -> Result<FlowExecution> {
         // Validate the caller's entry node BEFORE the retry loop below, whose
         // session-flow arm converts a terminal error into an Ok envelope. A
@@ -1130,7 +1141,12 @@ impl FlowEngine {
                         .map_err(|err| anyhow!(err.to_string()))?;
                 }
                 match self
-                    .execute_once(&ctx, original_input.clone(), entry_node.clone())
+                    .execute_once(
+                        &ctx,
+                        original_input.clone(),
+                        entry_node.clone(),
+                        bind_inputs,
+                    )
                     .await
                 {
                     Ok(value) => {
@@ -1261,13 +1277,14 @@ impl FlowEngine {
         ctx: &FlowContext<'_>,
         input: Value,
         entry_node: Option<String>,
+        bind_inputs: bool,
     ) -> Result<FlowExecution, FlowFailure> {
         let flow_ir = self.get_or_load_flow(ctx.pack_id, ctx.flow_id).await?;
         let mut state = ExecutionState::new(input);
         state.history = self.load_conversation_history(ctx);
         // Bind only declared parameters, before defaults and required checks.
         // Unknown activity fields must never become flow variables implicitly.
-        if let Some(input) = state.entry.as_object() {
+        if let Some(input) = state.entry.as_object().filter(|_| bind_inputs) {
             for name in &flow_ir.input_vars {
                 if let Some(value) = input.get(name) {
                     state.vars.insert(name.clone(), value.clone());
@@ -3213,7 +3230,7 @@ impl FlowEngine {
             caller: ctx.caller,
         };
 
-        let execution = Box::pin(self.execute(sub_ctx, sub_input))
+        let execution = Box::pin(self.execute_with_inputs(sub_ctx, sub_input))
             .await
             .with_context(|| format!("flow.call failed for {}", flow_id_owned))?;
         match execution.status {

@@ -134,3 +134,29 @@ async fn flow_foreach_binds_declared_child_parameters_before_defaults_and_requir
     assert_eq!(output["currency"], "QAR");
     assert!(output["variables"].get("untrusted").is_none());
 }
+
+#[tokio::test]
+async fn flow_input_binding_is_explicit_and_does_not_change_ordinary_ingress_variables() {
+    let engine = jump_test_engine();
+    let mut child = host_flow_for_test("price", &["calculate"], Some("calculate"));
+    child.input_vars = vec!["currency".into()];
+    child.vars_init.insert("currency".into(), json!("USD"));
+    child.nodes.values_mut().next().unwrap().payload_expr = json!({"currency":"{{vars.currency}}"});
+    engine.flow_cache.write().insert(
+        FlowKey {
+            pack_id: "test-pack".into(),
+            flow_id: "price".into(),
+        },
+        child,
+    );
+    let ordinary = engine
+        .execute(jump_ctx("price"), json!({"currency":"QAR"}))
+        .await
+        .unwrap();
+    assert_eq!(ordinary.output[0]["currency"], "USD");
+    let explicit = engine
+        .execute_with_inputs(jump_ctx("price"), json!({"currency":"QAR"}))
+        .await
+        .unwrap();
+    assert_eq!(explicit.output[0]["currency"], "QAR");
+}
