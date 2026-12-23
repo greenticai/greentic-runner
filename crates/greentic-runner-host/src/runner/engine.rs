@@ -212,6 +212,8 @@ struct HostFlow {
     /// `from_flow_collects_required_vars` in the meantime.
     #[allow(dead_code)]
     required_vars: Vec<String>,
+    /// All declared parameter names, including optional parameters without defaults.
+    input_vars: Vec<String>,
     /// Flow-level slot definitions extracted from `metadata.extra["greentic.slot_schema"]`.
     /// Injected into slot-extractor component invocations at dispatch time (Phase D).
     slot_schema: Option<Value>,
@@ -353,6 +355,7 @@ enum NodeKind {
     },
     ProviderInvoke,
     FlowCall,
+    FlowForEach,
     /// Hand the turn over to another flow and do NOT come back.
     ///
     /// [`FlowCall`] is a subroutine: it awaits the callee and turns a
@@ -395,6 +398,7 @@ enum NodeKind {
     SorlaCall {
         target: String,
     },
+    SorlaListAll,
     /// Native runtime-dispatch node for the Operala runtime. Mirrors
     /// [`SorlaCall`] but routes to the `"operala"` runtime name.
     OperalaCall {
@@ -1050,7 +1054,17 @@ impl FlowEngine {
     }
 
     pub async fn execute(&self, ctx: FlowContext<'_>, input: Value) -> Result<FlowExecution> {
-        self.execute_with_entry(ctx, input, None).await
+        self.execute_with_entry(ctx, input, None, false).await
+    }
+
+    /// Explicit flow-call/tool arguments may fill declared parameters. Ordinary
+    /// ingress data must not override operator-configured flow variables.
+    pub(crate) async fn execute_with_inputs(
+        &self,
+        ctx: FlowContext<'_>,
+        input: Value,
+    ) -> Result<FlowExecution> {
+        self.execute_with_entry(ctx, input, None, true).await
     }
 
     /// Execute a flow whose cursor starts at `entry_node` instead of the flow's
@@ -1075,7 +1089,7 @@ impl FlowEngine {
         input: Value,
         entry_node: &str,
     ) -> Result<FlowExecution> {
-        self.execute_with_entry(ctx, input, Some(entry_node.to_string()))
+        self.execute_with_entry(ctx, input, Some(entry_node.to_string()), false)
             .await
     }
 
@@ -1084,6 +1098,7 @@ impl FlowEngine {
         ctx: FlowContext<'_>,
         input: Value,
         entry_node: Option<String>,
+        bind_inputs: bool,
     ) -> Result<FlowExecution> {
         // Validate the caller's entry node BEFORE the retry loop below, whose
         // session-flow arm converts a terminal error into an Ok envelope. A
@@ -1126,7 +1141,12 @@ impl FlowEngine {
                         .map_err(|err| anyhow!(err.to_string()))?;
                 }
                 match self
-                    .execute_once(&ctx, original_input.clone(), entry_node.clone())
+                    .execute_once(
+                        &ctx,
+                        original_input.clone(),
+                        entry_node.clone(),
+                        bind_inputs,
+                    )
                     .await
                 {
                     Ok(value) => {
@@ -1257,10 +1277,20 @@ impl FlowEngine {
         ctx: &FlowContext<'_>,
         input: Value,
         entry_node: Option<String>,
+        bind_inputs: bool,
     ) -> Result<FlowExecution, FlowFailure> {
         let flow_ir = self.get_or_load_flow(ctx.pack_id, ctx.flow_id).await?;
         let mut state = ExecutionState::new(input);
         state.history = self.load_conversation_history(ctx);
+        // Bind only declared parameters, before defaults and required checks.
+        // Unknown activity fields must never become flow variables implicitly.
+        if let Some(input) = state.entry.as_object().filter(|_| bind_inputs) {
+            for name in &flow_ir.input_vars {
+                if let Some(value) = input.get(name) {
+                    state.vars.insert(name.clone(), value.clone());
+                }
+            }
+        }
         let missing = seed_vars_and_collect_missing_required(
             &flow_ir.vars_init,
             &flow_ir.required_vars,
@@ -1695,6 +1725,21 @@ impl FlowEngine {
                 .execute_flow_call(ctx, payload)
                 .await
                 .map(DispatchOutcome::complete),
+            NodeKind::FlowForEach => {
+                let call: super::flow_foreach::ForEach =
+                    serde_json::from_value(payload).context("invalid payload for flow.foreach")?;
+                let flow_id = call.flow_id.clone();
+                super::flow_foreach::collect(call, |input| {
+                    let flow_id = flow_id.clone();
+                    async move {
+                        self.execute_flow_call(ctx, json!({"flow_id": flow_id, "input": input}))
+                            .await
+                            .map(|output| output.payload)
+                    }
+                })
+                .await
+                .map(|output| DispatchOutcome::complete(NodeOutput::new(output)))
+            }
             NodeKind::FlowGoto => execute_flow_goto(payload),
             NodeKind::ProviderInvoke => self
                 .execute_provider_invoke(ctx, node_id, state, payload, event)
@@ -1978,6 +2023,22 @@ impl FlowEngine {
                 .execute_dw_agent_graph(ctx, graph_id, payload)
                 .await
                 .map(DispatchOutcome::complete),
+            NodeKind::SorlaListAll => {
+                let target = payload
+                    .get("target")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| anyhow!("sorla.list_all requires target"))?
+                    .to_string();
+                self.execute_sorla_call(
+                    ctx,
+                    node_id,
+                    &target,
+                    payload,
+                    node_has_error_route(&node.routing),
+                    true,
+                )
+                .await
+            }
             NodeKind::SorlaCall { target } => {
                 self.execute_sorla_call(
                     ctx,
@@ -1985,6 +2046,7 @@ impl FlowEngine {
                     target,
                     payload,
                     node_has_error_route(&node.routing),
+                    false,
                 )
                 .await
             }
@@ -2205,6 +2267,7 @@ impl FlowEngine {
         target: &str,
         payload: Value,
         has_error_route: bool,
+        paginate: bool,
     ) -> Result<DispatchOutcome> {
         // Caller identity for a route-document call (never sent over NATS):
         // `flow:<flow id>/<node id>`, mirroring the shape SP1's fixed
@@ -2212,15 +2275,27 @@ impl FlowEngine {
         let caller = format!("flow:{}/{node_id}", ctx.flow_id);
         let http_result = match self.mcp_secrets_for_dispatch() {
             Some(secrets) => {
-                crate::runner::sorla_node::execute_sorla_http(
-                    &*secrets,
-                    ctx.tenant,
-                    self.mcp_credential_unit(),
-                    target,
-                    &payload,
-                    &caller,
-                )
-                .await
+                if paginate {
+                    crate::runner::sorla_list_all::execute(
+                        &*secrets,
+                        ctx.tenant,
+                        self.mcp_credential_unit(),
+                        target,
+                        &payload,
+                        &caller,
+                    )
+                    .await
+                } else {
+                    crate::runner::sorla_node::execute_sorla_http(
+                        &*secrets,
+                        ctx.tenant,
+                        self.mcp_credential_unit(),
+                        target,
+                        &payload,
+                        &caller,
+                    )
+                    .await
+                }
             }
             // No secrets manager configured at all: a route document can
             // never resolve, which is exactly the "no route document" case.
@@ -2238,6 +2313,10 @@ impl FlowEngine {
                     has_error_route,
                 )))
             }
+            Ok(None) if paginate => sorla_failure(
+                "sorla.list_all requires an HTTP route document",
+                has_error_route,
+            ),
             Ok(None) if self.remote_dispatch_configured() => {
                 self.execute_remote_dispatch(ctx, "sorla", target, payload, false)
                     .await
@@ -2267,7 +2346,11 @@ impl FlowEngine {
         target: &str,
         payload: Value,
         _has_error_route: bool,
+        paginate: bool,
     ) -> Result<DispatchOutcome> {
+        if paginate {
+            bail!("sorla.list_all requires agentic-worker HTTP support");
+        }
         self.execute_remote_dispatch(ctx, "sorla", target, payload, false)
             .await
     }
@@ -3147,7 +3230,7 @@ impl FlowEngine {
             caller: ctx.caller,
         };
 
-        let execution = Box::pin(self.execute(sub_ctx, sub_input))
+        let execution = Box::pin(self.execute_with_inputs(sub_ctx, sub_input))
             .await
             .with_context(|| format!("flow.call failed for {}", flow_id_owned))?;
         match execution.status {
@@ -5467,6 +5550,13 @@ impl From<Flow> for HostFlow {
                     .collect::<JsonMap<String, Value>>()
             })
             .unwrap_or_default();
+        let input_vars = value
+            .metadata
+            .extra
+            .get("vars_init")
+            .and_then(Value::as_object)
+            .map(|declarations| declarations.keys().cloned().collect())
+            .unwrap_or_default();
         let required_vars = value
             .metadata
             .extra
@@ -5495,6 +5585,7 @@ impl From<Flow> for HostFlow {
             nodes,
             vars_init,
             required_vars,
+            input_vars,
             slot_schema,
         }
     }
@@ -5595,6 +5686,7 @@ impl From<Node> for HostNode {
         } else {
             match component_ref.as_str() {
                 "flow.call" => NodeKind::FlowCall,
+                "flow.foreach" => NodeKind::FlowForEach,
                 "flow.goto" => NodeKind::FlowGoto,
                 "provider.invoke" => NodeKind::ProviderInvoke,
                 "session.wait" => NodeKind::Wait,
@@ -5625,6 +5717,7 @@ impl From<Node> for HostNode {
                 "dw.agent_graph" => NodeKind::DwAgentGraph {
                     graph_id: raw_operation.clone().unwrap_or_default(),
                 },
+                "sorla.list_all" => NodeKind::SorlaListAll,
                 "sorla.call" => NodeKind::SorlaCall {
                     target: raw_operation.clone().unwrap_or_default(),
                 },
@@ -5683,6 +5776,7 @@ impl From<Node> for HostNode {
             NodeKind::PackComponent { component_ref } => component_ref.clone(),
             NodeKind::ProviderInvoke => "provider.invoke".to_string(),
             NodeKind::FlowCall => "flow.call".to_string(),
+            NodeKind::FlowForEach => "flow.foreach".to_string(),
             NodeKind::FlowGoto => "flow.goto".to_string(),
             NodeKind::BuiltinEmit { kind } => emit_ref_from_kind(kind),
             NodeKind::BuiltinStateGet => "state.get".to_string(),
@@ -5691,6 +5785,7 @@ impl From<Node> for HostNode {
             NodeKind::Wait => "session.wait".to_string(),
             NodeKind::DwAgent { .. } => "dw.agent".to_string(),
             NodeKind::DwAgentGraph { .. } => "dw.agent_graph".to_string(),
+            NodeKind::SorlaListAll => "sorla.list_all".to_string(),
             NodeKind::SorlaCall { .. } => "sorla.call".to_string(),
             NodeKind::OperalaCall { .. } => "operala.call".to_string(),
             NodeKind::AgenticCall { .. } => "agentic.call".to_string(),
@@ -7027,6 +7122,7 @@ mod tests {
 
             NodeKind::ProviderInvoke => Some("provider.invoke"),
             NodeKind::FlowCall => Some("flow.call"),
+            NodeKind::FlowForEach => Some("flow.foreach"),
             NodeKind::FlowGoto => Some("flow.goto"),
             NodeKind::BuiltinStateGet => Some("state.get"),
             NodeKind::BuiltinStateSet => Some("state.set"),
@@ -7036,6 +7132,7 @@ mod tests {
             NodeKind::Wait => Some("session.wait"),
             NodeKind::DwAgent { .. } => Some("dw.agent"),
             NodeKind::DwAgentGraph { .. } => Some("dw.agent_graph"),
+            NodeKind::SorlaListAll => Some("sorla.list_all"),
             NodeKind::SorlaCall { .. } => Some("sorla.call"),
             NodeKind::OperalaCall { .. } => Some("operala.call"),
             NodeKind::AgenticCall { .. } => Some("agentic.call"),
@@ -7052,6 +7149,7 @@ mod tests {
         for key in [
             "provider.invoke",
             "flow.call",
+            "flow.foreach",
             "flow.goto",
             "state.get",
             "state.set",
@@ -7060,6 +7158,7 @@ mod tests {
             "dw.agent",
             "dw.agent_graph",
             "sorla.call",
+            "sorla.list_all",
             "operala.call",
             "agentic.call",
             "telco-x.call",
@@ -9566,7 +9665,7 @@ mod tests {
         );
     }
 
-    fn host_flow_for_test(
+    pub(super) fn host_flow_for_test(
         flow_id: &str,
         node_ids: &[&str],
         default_start: Option<&str>,
@@ -9608,7 +9707,7 @@ mod tests {
         })
     }
 
-    fn jump_test_engine() -> FlowEngine {
+    pub(super) fn jump_test_engine() -> FlowEngine {
         let target_flow = host_flow_for_test("flow.target", &["node-a", "node-b"], None);
         FlowEngine {
             packs: Vec::new(),
@@ -9650,7 +9749,7 @@ mod tests {
         }
     }
 
-    fn jump_ctx<'a>(flow_id: &'a str) -> FlowContext<'a> {
+    pub(super) fn jump_ctx<'a>(flow_id: &'a str) -> FlowContext<'a> {
         FlowContext {
             tenant: "demo",
             pack_id: "test-pack",
@@ -10175,6 +10274,7 @@ mod tests {
             nodes: IndexMap::new(),
             vars_init: JsonMap::new(),
             required_vars: Vec::new(),
+            input_vars: Vec::new(),
             slot_schema: None,
         }
     }
@@ -10270,6 +10370,7 @@ mod tests {
             nodes: IndexMap::new(),
             vars_init: JsonMap::new(),
             required_vars: Vec::new(),
+            input_vars: Vec::new(),
             slot_schema: None,
         };
         let current_node = NodeId::from_str("current").unwrap();
@@ -10942,6 +11043,7 @@ mod tests {
             nodes: IndexMap::new(),
             vars_init: JsonMap::new(),
             required_vars: Vec::new(),
+            input_vars: Vec::new(),
             slot_schema: None,
         };
         let current = NodeId::from_str("current").unwrap();
@@ -10974,6 +11076,7 @@ mod tests {
             nodes: IndexMap::new(),
             vars_init: JsonMap::new(),
             required_vars: Vec::new(),
+            input_vars: Vec::new(),
             slot_schema: None,
         };
         let current = NodeId::from_str("current").unwrap();
@@ -11284,6 +11387,7 @@ mod tests {
             nodes: IndexMap::new(),
             vars_init: JsonMap::new(),
             required_vars: Vec::new(),
+            input_vars: Vec::new(),
             slot_schema: None,
         };
         let current = NodeId::from_str("current").unwrap();
@@ -11321,6 +11425,7 @@ mod tests {
             nodes: IndexMap::new(),
             vars_init: JsonMap::new(),
             required_vars: Vec::new(),
+            input_vars: Vec::new(),
         };
         let current = NodeId::from_str("gate").unwrap();
         let state = ExecutionState::new(json!({}));
@@ -11357,6 +11462,7 @@ mod tests {
             nodes: IndexMap::new(),
             vars_init: JsonMap::new(),
             required_vars: Vec::new(),
+            input_vars: Vec::new(),
             slot_schema: None,
         };
         let current = NodeId::from_str("current").unwrap();
@@ -11388,6 +11494,7 @@ mod tests {
             nodes: IndexMap::new(),
             vars_init: JsonMap::new(),
             required_vars: Vec::new(),
+            input_vars: Vec::new(),
             slot_schema: None,
         };
         let current = NodeId::from_str("current").unwrap();
@@ -11457,6 +11564,7 @@ mod tests {
             nodes: IndexMap::new(),
             vars_init: JsonMap::new(),
             required_vars: vec![],
+            input_vars: Vec::new(),
             slot_schema: None,
         };
         let routes =
@@ -11538,6 +11646,7 @@ mod tests {
             nodes: IndexMap::new(),
             vars_init: JsonMap::new(),
             required_vars: Vec::new(),
+            input_vars: Vec::new(),
             slot_schema: None,
         };
         let current = NodeId::from_str("current").unwrap();
@@ -11692,6 +11801,7 @@ mod tests {
             nodes: IndexMap::new(),
             vars_init: JsonMap::new(),
             required_vars: Vec::new(),
+            input_vars: Vec::new(),
             slot_schema: None,
         };
         let current = NodeId::from_str("current").unwrap();
@@ -12337,10 +12447,13 @@ mod tests {
         let flow = flow_with_extra(serde_json::json!({
             "vars_init": {
                 "region":  { "type": "string", "default": "us-east-1" },
-                "counter": { "type": "number", "default": 0 }
+                "counter": { "type": "number", "default": 0 },
+                "optional": { "type": "string" }
             }
         }));
         let host: HostFlow = HostFlow::from(flow);
+        assert!(host.input_vars.iter().any(|name| name == "optional"));
+        assert!(!host.vars_init.contains_key("optional"));
         assert_eq!(
             host.vars_init.get("region"),
             Some(&serde_json::json!("us-east-1"))
@@ -13450,6 +13563,7 @@ mod tests {
             nodes,
             vars_init: JsonMap::new(),
             required_vars: Vec::new(),
+            input_vars: Vec::new(),
         }
     }
 
@@ -14874,6 +14988,7 @@ mod tests {
             nodes,
             vars_init: JsonMap::new(),
             required_vars: Vec::new(),
+            input_vars: Vec::new(),
         }
     }
 
@@ -15815,3 +15930,7 @@ impl From<FlowRetryConfig> for RetryConfig {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "flow_foreach_engine_tests.rs"]
+mod foreach_engine_tests;
